@@ -9,6 +9,13 @@ from typing import Dict, List, Optional, Pattern
 
 logger = logging.getLogger(__name__)
 
+# A reStructuredText title line followed by an ``=`` (section) or ``-`` (entry)
+# underline, as emitted by ``cmake --help-variables`` / ``--help-modules`` /
+# ``--help-commands``. ``^`` subsection underlines are intentionally excluded so
+# that per-entry subsections (``Overview``, ``Commands``, ...) stay inside the
+# entry body.
+_HELP_BLOCK_RE = re.compile(r"^(?P<title>\S[^\n]*)\n[-=]{3,}[ \t]*\n", re.MULTILINE)
+
 
 def _tidy_doc(doc: str) -> str:
     doc = doc.strip()
@@ -17,6 +24,30 @@ def _tidy_doc(doc: str) -> str:
     doc = doc.replace("\n", " ")
     doc = doc.replace(".  ", ". ")
     return doc
+
+
+def _strip_directives(body: str) -> str:
+    """Drop leading ``.. versionadded::`` / ``.. versionchanged::`` blocks."""
+    directive = (
+        r"\A(?:\s*\.\. version(?:added|changed)::[^\n]*\n"
+        r"(?:[ \t]+[^\n]*\n|[ \t]*\n)*)+"
+    )
+    return re.sub(directive, "", body)
+
+
+def _split_help_blocks(text: str) -> Dict[str, str]:
+    """Split ``cmake --help-*`` output into ``{title: body}`` blocks.
+
+    The body of a block runs until the next title/underline pair, so an entry
+    with an empty description cannot swallow the following entry's header.
+    """
+    blocks: Dict[str, str] = {}
+    matches = list(_HELP_BLOCK_RE.finditer(text))
+    for i, match in enumerate(matches):
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        blocks[match.group("title")] = text[start:end]
+    return blocks
 
 
 class API(object):
@@ -213,6 +244,25 @@ endforeach()
         self._parse_variables()
         self._parse_modules()
 
+    def _run_help(self, *args: str) -> Optional[str]:
+        """Run ``cmake <args>`` and return stdout, or None on failure."""
+        p = subprocess.run(
+            [self._cmake, *args],
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            universal_newlines=True,
+        )
+        if p.returncode != 0:
+            return None
+        return str(p.stdout)
+
+    def _help_names(self, list_arg: str) -> List[str]:
+        """Return the canonical entry names from ``cmake --help-*-list``."""
+        out = self._run_help(list_arg)
+        if out is None:
+            return []
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
     def _parse_commands(self) -> None:
         """Load docs for builtin cmake functions
 
@@ -249,76 +299,55 @@ endforeach()
     def _parse_variables(self) -> None:
         """Load docs for builtin cmake variables
 
-        Loads the documentation for builtin cmake variables from
-        the result of `$ cmake --help-variables`.
+        Uses the authoritative name list from `$ cmake --help-variable-list`
+        and pulls each variable's description out of `$ cmake --help-variables`,
+        so a variable with an empty description is still registered.
         """
-        p = subprocess.run(
-            [self._cmake, "--help-variables"],
-            stdout=subprocess.PIPE,
-            encoding="utf-8",
-            universal_newlines=True,
-        )
-
-        if p.returncode != 0:
+        text = self._run_help("--help-variables")
+        if text is None:
             return
 
-        matches = re.finditer(
-            r"""
-(?P<variable>.+)\n
--+\n\n
-(?P<doc>[\s\S]+?)(?:\n\n|$)
-""",
-            p.stdout,
-            re.VERBOSE,
-        )
+        blocks = _split_help_blocks(text)
         self._builtin_variables.clear()
-        for match in matches:
-            variable = match.group("variable")
-            doc = _tidy_doc(match.group("doc"))
-            if variable == "CMAKE_MATCH_<n>":
+        self._builtin_variable_template.clear()
+        for name in self._help_names("--help-variable-list"):
+            doc = _tidy_doc(_strip_directives(blocks.get(name, "")))
+            if name == "CMAKE_MATCH_<n>":
                 for i in range(10):
                     self._builtin_variables[f"CMAKE_MATCH_{i}"] = doc
-            elif "<" in variable:
-                variable = re.sub(r"<[^>]+>", r"[^_]+", variable)
-                pattern = re.compile(variable)
+            elif "<" in name:
+                pattern = re.compile(re.sub(r"<[^>]+>", r"[^_]+", name))
                 self._builtin_variable_template[pattern] = doc
             else:
-                self._builtin_variables[variable] = doc
+                self._builtin_variables[name] = doc
 
     def _parse_modules(self) -> None:
         """Loads docs for all modules in the cmake distribution
 
-        Loads the documentation for cmake modules included in the
-        distribution from the result of `$ cmake --help-modules`.
+        Uses the authoritative name list from `$ cmake --help-module-list` and
+        pulls each module's overview out of `$ cmake --help-modules`.
         """
-        p = subprocess.run(
-            [self._cmake, "--help-modules"],
-            stdout=subprocess.PIPE,
-            encoding="utf-8",
-            universal_newlines=True,
-        )
-
-        if p.returncode != 0:
+        text = self._run_help("--help-modules")
+        if text is None:
             return
 
-        matches = re.finditer(
-            r"""
-(?P<module>.+)\n
--+\n+?
-(?:(?P<header>\w[\w\s]+)\n\^+\n+?)?
-(?P<doc>(?:.|\n)*?\n\n)
-""",
-            p.stdout + "\n\n",
-            re.VERBOSE,
-        )
+        blocks = _split_help_blocks(text)
         self._builtin_modules.clear()
-        for match in matches:
-            module = match.group("module")
-            header = match.group("header")
-            doc = _tidy_doc(match.group("doc"))
-            if header != "Overview":
-                doc = ""
-            self._builtin_modules[module] = doc
+        for name in self._help_names("--help-module-list"):
+            self._builtin_modules[name] = self._module_overview(blocks.get(name, ""))
+
+    @staticmethod
+    def _module_overview(body: str) -> str:
+        """Return the module ``Overview`` section text, or "" when absent."""
+        body = _strip_directives(body)
+        overview = (
+            r"[ \t]*(?P<header>\S[^\n]*?)[ \t]*\n\^{3,}[ \t]*\n+"
+            r"(?P<doc>.*?)(?:\n\n|\Z)"
+        )
+        match = re.match(overview, body, re.DOTALL)
+        if match is None or match.group("header") != "Overview":
+            return ""
+        return _tidy_doc(match.group("doc"))
 
     def get_command_doc(self, command: str) -> Optional[str]:
         return self._builtin_commands.get(command)
